@@ -1,0 +1,5 @@
+# Pinned vLLM image + boto3 only. Used for the s3direct/cached modes; resident modes run the pinned image untouched.
+ARG BASE
+FROM ${BASE}
+ARG BOTO3=1.44.23
+RUN (python3 -m pip install --no-cache-dir "boto3==${BOTO3}") || (uv pip install --system "boto3==${BOTO3}")

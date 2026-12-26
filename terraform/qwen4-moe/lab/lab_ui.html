@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4 MoE Lab</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --mut:#666; --line:#d9d9d9; --acc:#1d4ed8; --card:#f6f7f9; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --fg:#e8e8e8; --mut:#9aa0a6; --line:#2d3139; --acc:#7aa2ff; --card:#1d2026; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width:820px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--mut); margin:0 0 16px; font-size:13px; }
+  textarea { width:100%; box-sizing:border-box; min-height:120px; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--fg); font:inherit; }
+  .row { display:flex; gap:12px; align-items:center; margin:10px 0; flex-wrap:wrap; }
+  label { color:var(--mut); font-size:13px; }
+  input[type=number] { width:80px; padding:6px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); }
+  button { padding:8px 20px; border:0; border-radius:8px; background:var(--acc); color:#fff; font:inherit; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:14px 0; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .stat b { display:block; font-size:20px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--mut); font-size:12px; }
+  pre { white-space:pre-wrap; word-wrap:break-word; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-height:80px; margin:6px 0 14px; font:14px/1.5 ui-monospace, Menlo, monospace; }
+  .err { color:#c0392b; }
+  h2 { font-size:13px; color:var(--mut); margin:10px 0 0; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Qwen4 MoE Lab</h1>
+  <p class="sub" id="health">checking server…</p>
+  <textarea id="prompt" placeholder="Type a prompt…">Explain in four sentences why a mixture-of-experts model can be cheaper to serve than a dense model of the same total size.</textarea>
+  <div class="row">
+    <button id="run">Run</button>
+    <label>max tokens <input id="max" type="number" value="256" min="1" max="4096"></label>
+    <label>temperature <input id="temp" type="number" value="0" min="0" max="2" step="0.1"></label>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="s-first">–</b><span>first-output time</span></div>
+    <div class="stat"><b id="s-tok">–</b><span>output tokens</span></div>
+    <div class="stat"><b id="s-total">–</b><span>total time</span></div>
+    <div class="stat"><b id="s-rate">–</b><span>tokens/s after first output</span></div>
+  </div>
+  <h2>Reasoning (if the model sends any)</h2>
+  <pre id="think"></pre>
+  <h2>Answer</h2>
+  <pre id="out"></pre>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const sec = ms => (ms/1000).toFixed(2) + " s";
+let MODEL = null;
+
+async function health() {
+  try {
+    const r = await fetch("/v1/models");
+    const j = await r.json();
+    MODEL = j.data[0].id;
+    $("health").textContent = "server healthy · model: " + MODEL;
+  } catch (e) {
+    $("health").textContent = "server not ready yet (model still loading?) – retrying…";
+    setTimeout(health, 5000);
+  }
+}
+health();
+
+$("run").onclick = async () => {
+  if (!MODEL) { await health(); if (!MODEL) return; }
+  $("run").disabled = true;
+  $("out").textContent = ""; $("think").textContent = "";
+  for (const id of ["s-first","s-tok","s-total","s-rate"]) $(id).textContent = "–";
+  const t0 = performance.now();
+  let tFirst = null, usageTokens = null, chunks = 0;
+  const tick = setInterval(() => { $("s-total").textContent = sec(performance.now() - t0); }, 100);
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [{role: "user", content: $("prompt").value}],
+        max_tokens: +$("max").value,
+        temperature: +$("temp").value,
+        stream: true,
+        stream_options: {include_usage: true}
+      })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status + " " + await r.text());
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 2);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        const j = JSON.parse(data);
+        if (j.usage) usageTokens = j.usage.completion_tokens;
+        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        const text = d.content || "", think = d.reasoning_content || d.reasoning || "";
+        if (text || think) {
+          chunks++;
+          if (tFirst === null) { tFirst = performance.now() - t0; $("s-first").textContent = sec(tFirst); }
+          if (text) $("out").textContent += text;
+          if (think) $("think").textContent += think;
+        }
+      }
+    }
+    const total = performance.now() - t0;
+    const n = usageTokens !== null ? usageTokens : chunks;
+    $("s-tok").textContent = n + (usageTokens === null ? " (chunks)" : "");
+    $("s-total").textContent = sec(total);
+    if (tFirst !== null && total > tFirst && n > 1) $("s-rate").textContent = ((n - 1) / ((total - tFirst) / 1000)).toFixed(1);
+  } catch (e) {
+    $("out").innerHTML = '<span class="err"></span>';
+    $("out").firstChild.textContent = String(e);
+  } finally {
+    clearInterval(tick);
+    $("run").disabled = false;
+  }
+};
+</script>
+</body>
+</html>

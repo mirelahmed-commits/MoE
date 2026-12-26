@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoE Lab Load Dashboard</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --mut:#666; --line:#d9d9d9; --acc:#1d4ed8; --card:#f6f7f9; --bad:#c0392b; --ok:#1e8e3e; --warn:#b26a00; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --fg:#e8e8e8; --mut:#9aa0a6; --line:#2d3139; --acc:#7aa2ff; --card:#1d2026; --bad:#ff7b6b; --ok:#5fd07a; --warn:#e0a030; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, sans-serif; }
+  main { max-width:1180px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--mut); margin:22px 0 8px; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+  .badge { padding:3px 10px; border-radius:99px; border:1px solid var(--line); font-size:12px; background:var(--card); }
+  .good { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; align-items:start; }
+  label { display:block; color:var(--mut); font-size:12px; margin-bottom:3px; }
+  select, input[type=number] { width:100%; padding:6px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  .cats label { display:flex; gap:6px; color:var(--fg); font-size:13px; margin:2px 0; }
+  button { padding:8px 18px; border:0; border-radius:8px; font:inherit; cursor:pointer; background:var(--acc); color:#fff; }
+  button.stop { background:var(--bad); } button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); } button:disabled { opacity:.45; cursor:default; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .tile b { display:block; font-size:22px; font-variant-numeric:tabular-nums; } .tile span { color:var(--mut); font-size:12px; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px; }
+  canvas { width:100%; height:110px; display:block; } .ct { font-size:12px; color:var(--mut); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); white-space:nowrap; } th { color:var(--mut); font-weight:600; }
+  tr.row { cursor:pointer; } tr.row:hover { background:var(--bg); } tr.sel { outline:2px solid var(--acc); }
+  .scroll { max-height:300px; overflow:auto; }
+  pre { white-space:pre-wrap; word-wrap:break-word; margin:4px 0 10px; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:8px; font:12.5px/1.45 ui-monospace, Menlo, monospace; max-height:240px; overflow:auto; }
+  .eid { display:inline-block; min-width:26px; text-align:center; margin:1px; padding:1px 4px; border-radius:4px; background:var(--bg); border:1px solid var(--line); font:12px ui-monospace, Menlo, monospace; }
+  .eid.re { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:10px; }
+  .note { color:var(--mut); font-size:12px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <h1>MoE Lab · Qwen4 load dashboard</h1>
+    <div><span class="badge" id="conn">checking endpoint…</span> <span class="badge" id="runstate">idle</span></div>
+  </div>
+  <p class="note" id="endpoint"></p>
+
+  <h2>Run controls</h2>
+  <div class="panel">
+    <div class="controls">
+      <div class="cats"><label>Categories</label><div id="cats"></div></div>
+      <div>
+        <label>Workload mode (same seeded prompt set)</label>
+        <select id="mode"><option value="interleaved">interleaved (round-robin across categories)</option><option value="grouped">grouped (one category at a time)</option></select>
+        <label style="margin-top:8px">Concurrency</label>
+        <select id="conc"><option>1</option><option>4</option><option>8</option></select>
+        <label style="display:flex;gap:6px;margin-top:6px;color:var(--fg)"><input type="checkbox" id="ramp"> ramp 1 → 4 → 8 in equal thirds</label>
+      </div>
+      <div>
+        <label>Time limit (minutes)</label>
+        <input type="number" id="dur" value="5" min="0.2" max="120" step="0.5">
+        <p class="note" id="fixed" style="margin-top:8px"></p>
+      </div>
+      <div>
+        <button id="start">Start</button> <button id="stop" class="stop" disabled>Stop</button>
+        <p style="margin-top:8px"><button id="probe" class="ghost">Send 1 test request</button></p>
+        <p class="note" id="probeout"></p>
+      </div>
+    </div>
+  </div>
+
+  <h2>Live</h2>
+  <div class="tiles">
+    <div class="panel tile"><b id="t-rate">–</b><span>requests/s (last 10 s)</span></div>
+    <div class="panel tile"><b id="t-active">–</b><span>active requests (target <span id="t-target">–</span>)</span></div>
+    <div class="panel tile"><b id="t-err">–</b><span>errors (cancelled: <span id="t-can">0</span>)</span></div>
+    <div class="panel tile"><b id="t-ttft">–</b><span>time to first output p50 / p95</span></div>
+    <div class="panel tile"><b id="t-tps">–</b><span>output tokens/s (last 10 s)</span></div>
+    <div class="panel tile"><b id="t-prog">–</b><span>elapsed · prompts sent</span></div>
+  </div>
+  <div class="charts" style="margin-top:10px">
+    <div class="panel"><div class="ct">requests/s</div><canvas id="c-rate"></canvas></div>
+    <div class="panel"><div class="ct">active requests</div><canvas id="c-active"></canvas></div>
+    <div class="panel"><div class="ct">time to first output p50 (s)</div><canvas id="c-ttft"></canvas></div>
+    <div class="panel"><div class="ct">output tokens/s</div><canvas id="c-tps"></canvas></div>
+  </div>
+
+  <h2>Request failures</h2>
+  <div class="panel"><div id="errs" class="note">none</div></div>
+
+  <h2>Requests (click one)</h2>
+  <div class="panel scroll"><table><thead><tr><th>time</th><th>category</th><th>status</th><th>in tok</th><th>out tok</th><th>first out</th><th>total</th><th>tok/s</th><th>alone?</th><th>router</th></tr></thead><tbody id="rows"></tbody></table></div>
+
+  <div id="detail" class="panel" style="margin-top:10px;display:none"></div>
+
+  <h2>Router · one instrumented MoE layer</h2>
+  <div class="panel" id="router"><p class="note">Router panel unavailable until real traces arrive.</p></div>
+
+  <h2>Cache hit rates</h2>
+  <div class="panel"><p class="note">Not shown: the live cache path does not report GPU/RAM/S3 cache hits yet. Nothing is estimated here.</p></div>
+
+  <h2>Saved runs</h2>
+  <div class="panel"><p class="note">Raw files are in <b>moe-lab/loadgen/runs/&lt;run id&gt;/</b> on your Mac: <code>run.json</code>, <code>requests.jsonl</code> (every request incl. full prompt/output, lengths, timings), <code>traces.jsonl</code> (router IDs), <code>series.jsonl</code> (per-second metrics).</p></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const f = (x, d=2) => x == null ? "–" : Number(x).toFixed(d);
+let CFG = null, selected = null, lastReq = [];
+
+async function init() {
+  CFG = await (await fetch("/api/config")).json();
+  $("endpoint").textContent = "Endpoint (private, via your SSM tunnel): " + CFG.endpoint + " · corpus seed " + CFG.corpus_seed + " · corpus hash " + CFG.corpus_sha256_16;
+  $("fixed").textContent = "Fixed for every request: max_tokens " + CFG.generation_settings.max_tokens + ", temperature " + CFG.generation_settings.temperature + ", seed " + CFG.generation_settings.seed + ", streaming.";
+  for (const c of CFG.categories) {
+    const l = document.createElement("label");
+    const i = document.createElement("input"); i.type = "checkbox"; i.value = c; i.checked = true;
+    l.append(i, document.createTextNode(CFG.labels[c] + " (" + CFG.counts[c] + ")"));
+    $("cats").append(l);
+  }
+  checkConn(); setInterval(checkConn, 15000);
+  connect();
+}
+async function checkConn() {
+  try {
+    const j = await (await fetch("/api/connectivity")).json();
+    $("conn").className = "badge " + (j.ok ? "good" : "bad");
+    $("conn").textContent = j.ok ? "endpoint reachable from container · " + j.model : "endpoint NOT reachable from container";
+    $("conn").title = JSON.stringify(j, null, 1);
+  } catch (e) { $("conn").textContent = "dashboard backend unreachable"; $("conn").className = "badge bad"; }
+}
+$("start").onclick = async () => {
+  const cats = [...$("cats").querySelectorAll("input:checked")].map(i => i.value);
+  const r = await fetch("/api/start", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+    categories: cats, mode: $("mode").value, concurrency: +$("conc").value, ramp: $("ramp").checked, duration_min: +$("dur").value})});
+  if (!r.ok) alert((await r.json()).error);
+};
+$("stop").onclick = () => fetch("/api/stop", {method:"POST"});
+$("probe").onclick = async () => {
+  $("probeout").textContent = "sending…";
+  const j = await (await fetch("/api/probe", {method:"POST"})).json();
+  $("probeout").textContent = j.ok ? "OK · first output " + f(j.request.ttft_s) + " s · " + j.request.output_tokens + " tokens · router: " + j.request.router.status
+                                   : "FAILED: " + (j.error || (j.request && j.request.error));
+};
+
+function connect() {
+  const es = new EventSource("/api/events");
+  es.onmessage = e => render(JSON.parse(e.data));
+  es.onerror = () => { $("runstate").textContent = "dashboard disconnected – retrying"; };
+}
+function render(s) {
+  $("runstate").textContent = s.state + (s.run ? " · " + s.run : "");
+  $("runstate").className = "badge " + (s.state === "running" ? "good" : "");
+  $("start").disabled = s.state === "running"; $("stop").disabled = s.state !== "running";
+  if (s.state === "idle") return;
+  $("t-rate").textContent = f(s.rate); $("t-active").textContent = s.active; $("t-target").textContent = s.target_conc;
+  $("t-err").textContent = s.errors; $("t-err").className = s.errors ? "bad" : ""; $("t-can").textContent = s.cancelled;
+  $("t-ttft").textContent = f(s.ttft_p50) + " / " + f(s.ttft_p95) + " s"; $("t-tps").textContent = f(s.tok_s, 1);
+  $("t-prog").textContent = Math.round(s.elapsed) + " / " + s.duration + " s · " + s.sent;
+  draw("c-rate", s.series.map(p => p.rate)); draw("c-active", s.series.map(p => p.active));
+  draw("c-ttft", s.series.map(p => p.ttft_p50)); draw("c-tps", s.series.map(p => p.tok_s));
+  const E = $("errs"); E.textContent = "";
+  if (!s.recent_errors.length) { E.textContent = "none"; E.className = "note"; }
+  else for (const e of s.recent_errors) { const d = document.createElement("div"); d.className = "bad"; d.textContent = new Date(e.ts*1000).toLocaleTimeString() + " · " + e.category + " · " + e.id + " · " + e.error; E.append(d); }
+  const rows = $("rows"); rows.textContent = "";
+  for (const r of s.requests) {
+    const tr = document.createElement("tr"); tr.className = "row" + (r.id === selected ? " sel" : "");
+    const cells = [new Date(r.start_ts*1000).toLocaleTimeString(), r.category, r.status, r.input_tokens ?? "–", r.output_tokens ?? "–", f(r.ttft_s), f(r.total_s), f(r.decode_tok_s, 1), r.overlap ? "no" : "yes", r.router];
+    for (const c of cells) { const td = document.createElement("td"); td.textContent = c; tr.append(td); }
+    if (r.status === "error") tr.children[2].className = "bad";
+    tr.onclick = () => openReq(r.id); rows.append(tr);
+  }
+  renderRouterState(s.router_trace);
+}
+function draw(id, ys) {
+  const c = $(id), w = c.width = c.clientWidth * 2, h = c.height = 220, x = c.getContext("2d");
+  const v = ys.map(y => y == null ? 0 : y), mx = Math.max(1e-9, ...v) * 1.1;
+  const css = getComputedStyle(document.body);
+  x.clearRect(0, 0, w, h); x.strokeStyle = css.getPropertyValue("--line"); x.strokeRect(0, 0, w, h);
+  x.fillStyle = css.getPropertyValue("--mut"); x.font = "20px system-ui"; x.fillText(mx.toFixed(2), 6, 20);
+  if (v.length < 2) return;
+  x.strokeStyle = css.getPropertyValue("--acc"); x.lineWidth = 3; x.beginPath();
+  v.forEach((y, i) => { const px = i / (v.length - 1) * (w - 8) + 4, py = h - 6 - (y / mx) * (h - 34); i ? x.lineTo(px, py) : x.moveTo(px, py); });
+  x.stroke();
+}
+async function openReq(id) {
+  selected = id;
+  const r = await (await fetch("/api/request/" + id)).json();
+  const D = $("detail"); D.style.display = ""; D.textContent = "";
+  const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; D.append(e); return e; };
+  add("b", r.category + " · " + r.prompt_id + " · " + r.status + (r.error ? " · " + r.error : ""));
+  add("div", "input " + (r.input_tokens ?? "?") + " tok · output " + (r.output_tokens ?? "?") + " tok · first output " + f(r.ttft_s) + " s · total " + f(r.total_s) + " s", "note");
+  add("div", "Prompt", "note"); add("pre", r.prompt); add("div", "Output", "note"); add("pre", r.output || "(none)");
+  add("div", "Routed experts · layer " + (r.router.layer ?? "?"), "note");
+  const ro = r.router;
+  if (ro.status !== "ok") { add("div", "Not available for this request: " + (ro.status === "not_attributed" ? ro.note : (ro.note || "no router traces")), "warn"); return; }
+  if (ro.source === "mock") add("div", "MOCK TRACE – generated by the local test server, not from Qwen4.", "bad");
+  const pre = ro.steps.filter(s => s.phase === "prefill"), dec = ro.steps.filter(s => s.phase === "decode");
+  const cnt = {}; pre.forEach(s => s.ids.forEach(t => t.forEach(e => cnt[e] = (cnt[e] || 0) + 1)));
+  add("div", "PREFILL — " + pre.reduce((a, s) => a + s.n, 0) + " prompt tokens in " + pre.length + " step(s). Most selected experts (id × count):", "note");
+  add("div", Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 16).map(([e, c]) => e + "×" + c).join("  ") || "–");
+  add("div", "DECODE — " + dec.length + " steps, one token each. Highlighted = also selected in the previous step.", "note");
+  const box = document.createElement("div"); box.className = "scroll"; let prev = [];
+  dec.forEach((s, i) => { const ids = s.ids[0], line = document.createElement("div"); line.append(document.createTextNode("step " + String(i + 1).padStart(3, " ") + "  "));
+    ids.forEach(e => { const sp = document.createElement("span"); sp.className = "eid" + (prev.includes(e) ? " re" : ""); sp.textContent = e; line.append(sp); });
+    const re = prev.length ? ids.filter(e => prev.includes(e)).length : null; line.append(document.createTextNode(re == null ? "" : "  reuse " + re + "/" + ids.length)); box.append(line); prev = ids; });
+  D.append(box);
+}
+let routerTimer = 0;
+async function renderRouterState(rt) {
+  if (Date.now() - routerTimer < 4000) return; routerTimer = Date.now();
+  const R = $("router"); R.textContent = "";
+  if (!rt || !rt.available) { const p = document.createElement("p"); p.className = "note"; p.textContent = "Router panel unavailable until real traces arrive. (" + (rt ? rt.note : "no data") + ")"; R.append(p); return; }
+  const s = await (await fetch("/api/router/summary")).json();
+  const h = document.createElement("p"); h.className = "note";
+  h.textContent = "Tracer source: " + s.source + " · layer " + s.layer + " · attributed requests: " + s.attributed_requests + " (only requests that ran alone can be attributed; run at concurrency 1 to collect traces)";
+  R.append(h);
+  if (s.source === "mock") { const m = document.createElement("p"); m.className = "bad"; m.textContent = "MOCK TRACES from the local test server – not Qwen4."; R.append(m); }
+  const t = document.createElement("table"); t.innerHTML = "<thead><tr><th>category</th><th>requests</th><th>top decode experts (id×n)</th><th>top prefill experts (id×n)</th><th>adjacent decode reuse</th></tr></thead>";
+  const tb = document.createElement("tbody");
+  for (const [k, v] of Object.entries(s.categories)) {
+    const tr = document.createElement("tr");
+    [CFG.labels[k], v.requests, v.top_decode.map(x => x.join("×")).join("  "), v.top_prefill.map(x => x.join("×")).join("  "), v.decode_reuse_mean == null ? "–" : (v.decode_reuse_mean * 100).toFixed(0) + "% of experts (" + v.decode_pairs + " step pairs)"]
+      .forEach(c => { const td = document.createElement("td"); td.textContent = c; tr.append(td); });
+    tb.append(tr);
+  }
+  t.append(tb); const w = document.createElement("div"); w.className = "scroll"; w.append(t); R.append(w);
+}
+init();
+</script>
+</body>
+</html>

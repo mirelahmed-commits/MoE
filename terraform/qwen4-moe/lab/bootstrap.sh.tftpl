@@ -1,0 +1,180 @@
+#!/bin/bash
+# Qwen4 MoE lab worker bootstrap (runs once as root via cloud-init user_data).
+# Log: /var/log/lab-bootstrap.log   Status: /var/log/lab-status
+exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+set -u
+
+# ---- hard cutoff FIRST: power off ${expiry_minutes} min after boot (shutdown behaviour = terminate) ----
+shutdown -P +${expiry_minutes} "qwen4-moe lab ${expiry_minutes}-minute limit" || true
+systemd-run --unit=lab-expiry --on-active=${expiry_minutes}m /usr/sbin/poweroff || true
+echo "booted $(date -u +%FT%TZ); auto-terminate at $(date -u -d '+${expiry_minutes} minutes' +%FT%TZ)" > /var/log/lab-status
+
+# ---- self-shutdown watchdog (FIRST line of defence, independent of the driver, the lab bundle and the admin module; the timer above is the backstop) ----
+mkdir -p /opt/lab/trace
+cat > /opt/lab/watchdog.sh <<'EOW'
+#!/bin/bash
+# powers the worker off if: the lab bundle never arrives (BUNDLE_MIN), the driver never makes contact (FIRST_MIN), or the driver goes silent (STALE_MIN)
+UPT=$${UPTIME_FILE:-/proc/uptime}; TR=$${TRACE_DIR:-/opt/lab/trace}; BUN=$${BUNDLE_FILE:-/opt/lab/plugin/ops/lab_admin.py}
+OFF=$${POWEROFF_CMD:-/usr/sbin/poweroff}; NAP=$${NAP_S:-60}; BM=$${BUNDLE_MIN:-50}; FM=$${FIRST_MIN:-75}; SM=$${STALE_MIN:-45}; LOG=$${WD_LOG:-/var/log/lab-watchdog.log}
+while true; do
+  up=$(cut -d. -f1 < $UPT); now=$(date +%s); why=""
+  if [ ! -f $BUN ] && [ $up -gt $((BM*60)) ]; then why="bundle never arrived after $BM min"; fi
+  if [ -z "$why" ] && [ ! -f $TR/last_driver_contact ] && [ $up -gt $((FM*60)) ]; then why="no driver contact after $FM min"; fi
+  if [ -z "$why" ] && [ -f $TR/last_driver_contact ]; then last=$(cat $TR/last_driver_contact); [ $((now-last)) -gt $((SM*60)) ] && why="driver silent for over $SM min"; fi
+  if [ -n "$why" ]; then echo "$(date -u +%FT%TZ) WATCHDOG POWEROFF: $why" >> $LOG; echo "WATCHDOG POWEROFF: $why" >> /var/log/lab-status; mkdir -p $TR; cp /var/log/lab-bootstrap.log $TR/ 2>/dev/null; $OFF; exit 0; fi
+  sleep $NAP
+done
+EOW
+chmod +x /opt/lab/watchdog.sh
+systemd-run --unit=lab-watchdog /opt/lab/watchdog.sh || true
+
+# ---- prompt page + proxy (127.0.0.1 only unless the optional load driver is enabled) ----
+mkdir -p /opt/lab /opt/hf /opt/lab/trace
+echo '${proxy_b64}' | base64 -d > /opt/lab/lab_proxy.py
+echo '${ui_b64}' | base64 -d > /opt/lab/lab_ui.html
+cat > /etc/systemd/system/lab-proxy.service <<'UNIT'
+[Unit]
+Description=Qwen4 lab proxy and prompt page
+After=network-online.target
+[Service]
+Environment=LAB_PROXY_BIND=${proxy_bind}
+Environment=LAB_ADMIN=${proxy_admin}
+ExecStart=/usr/bin/python3 /opt/lab/lab_proxy.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now lab-proxy
+
+# ---- GPU + docker sanity ----
+for i in $(seq 1 60); do nvidia-smi >/dev/null 2>&1 && break; sleep 5; done
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv | tee -a /var/log/lab-status
+for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 5; done
+
+# ---- 1 Hz GPU memory/utilisation log, independent of vLLM (this is the external proof of what the GPU holds) ----
+cat > /etc/systemd/system/lab-gpu-sampler.service <<'UNIT'
+[Unit]
+Description=1 Hz nvidia-smi sampler
+After=network-online.target
+[Service]
+ExecStart=/bin/sh -c 'exec nvidia-smi --query-gpu=timestamp,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.sm --format=csv -l 1 >> /opt/lab/trace/gpu.csv'
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now lab-gpu-sampler
+
+# ---- pinned image (digest) ----
+echo "pulling image ${image}" | tee -a /var/log/lab-status
+docker pull ${image} || { echo "IMAGE PULL FAILED" | tee -a /var/log/lab-status; exit 1; }
+
+# ---- lab bundle (expert-cache plugin, ops scripts, JMeter assets), staged in S3 BEFORE this instance was launched ----
+mkdir -p /opt/lab/plugin
+if [ -n "${bundle_sha256}" ]; then
+  if aws s3 cp s3://${bucket}/lab/lab_bundle.tgz /tmp/lab_bundle.tgz --region ${region} \
+     && echo "${bundle_sha256}  /tmp/lab_bundle.tgz" | sha256sum -c -; then
+    tar -xzf /tmp/lab_bundle.tgz -C /opt/lab/plugin
+    # derived image = the pinned image + boto3 only (no other change); offload modes use it, resident modes do not
+    docker build -q -t qwen4-offload -f /opt/lab/plugin/Dockerfile.offload --build-arg BASE=${image} /opt/lab/plugin \
+      && echo "offload image built" | tee -a /var/log/lab-status \
+      || echo "OFFLOAD IMAGE BUILD FAILED (offload modes unavailable)" | tee -a /var/log/lab-status
+  else
+    echo "BUNDLE FETCH/CHECKSUM FAILED (offload modes unavailable)" | tee -a /var/log/lab-status
+  fi
+else
+  echo "no bundle configured: resident modes only" | tee -a /var/log/lab-status
+fi
+
+# ---- start script ----
+cat > /opt/lab/start_vllm.sh <<'EOS'
+#!/bin/bash
+# usage: sudo /opt/lab/start_vllm.sh MODE [trace]
+#   resident        pinned image, CUDA graphs ON, no plugin             (the successful baseline path)
+#   resident-eager  same, --enforce-eager                               (like-for-like control for the two below)
+#   s3direct        plugin: experts fetched from S3 every step, caches bypassed   (--enforce-eager)
+#   cached          plugin: GPU slots -> host RAM -> S3                          (--enforce-eager)
+#   trace (2nd arg, s3direct/cached only) starts with router tracing ON (ids + mixing weights). Overhead: not for timing runs.
+#       Tracing can also be switched on/off WITHOUT a restart:  POST /lab/control {"cmd":"trace","on":true}
+# Benchmark overrides (all optional; defaults are the Terraform values, so earlier runs are unchanged):
+#   KV_MIB=<n> fixed KV bytes   KV=util  KV sized by vLLM from --gpu-memory-utilization   GPU_UTIL=0.92   MAX_SEQS=16   MAX_LEN=8192
+#   GPU_SLOTS=64  HOST_MIB=192  LAYERS=0 (offloaded layers)   SELFTEST=warn|strict|off
+# Held identical in every mode: model, revision, max-model-len, max-num-seqs, KV-cache bytes (a fixed number of GiB, not a
+# fraction of whatever memory is left), prefix caching OFF. To reproduce the original baseline instead:
+#   sudo env PREFIX_CACHE=default KV=util /opt/lab/start_vllm.sh resident
+MODE="$1"; [ -z "$MODE" ] && MODE=resident
+TRACE="$2"
+docker rm -f qwen4 >/dev/null 2>&1
+cd /opt/lab/trace && rm -f router.jsonl cache_metrics.json cache_events.jsonl control.json control_ack.json config.json
+IMAGE=${image}
+ENVS="-e VLLM_LOGGING_LEVEL=INFO -e HF_HUB_ENABLE_HF_TRANSFER=0 -e VLLM_USE_RUST_FRONTEND=1"
+EXTRA=""; MOUNTS=""
+PFX="--no-enable-prefix-caching"
+[ "$PREFIX_CACHE" = "default" ] && PFX=""
+KVFLAG="--kv-cache-memory-bytes ${kv_cache_bytes}"
+[ -n "$KV_MIB" ] && KVFLAG="--kv-cache-memory-bytes $(( KV_MIB * 1048576 ))"   # fixed KV in MiB (benchmark ladder)
+[ "$KV" = "util" ] && KVFLAG=""                                                 # vLLM sizes KV from --gpu-memory-utilization
+case "$MODE" in
+  resident) ;;
+  resident-eager) EXTRA="--enforce-eager" ;;
+  s3direct|cached)
+    docker image inspect qwen4-offload >/dev/null 2>&1 || { echo "qwen4-offload image missing: bundle not staged or build failed (see /var/log/lab-status)"; exit 1; }
+    IMAGE=qwen4-offload
+    EXTRA="--enforce-eager"
+    MOUNTS="-v /opt/lab/plugin:/opt/lab/plugin:ro"
+    ENVS="$ENVS -e PYTHONPATH=/opt/lab/plugin -e VLLM_PLUGINS=lab_expertcache -e LAB_OFFLOAD_MODE=$MODE -e LAB_OFFLOAD_LAYERS=$${LAYERS:-${offload_layers}} -e LAB_GPU_SLOTS=$${GPU_SLOTS:-${gpu_slots}} -e LAB_HOST_MIB=$${HOST_MIB:-${host_mib}} -e LAB_HOST_POLICY=${host_policy} -e LAB_MAX_NUM_SEQS=$${MAX_SEQS:-${max_num_seqs}} -e LAB_S3_BUCKET=${bucket} -e LAB_S3_PREFIX=${prefix} -e LAB_S3_VERSION=${version} -e LAB_S3_REGION=${region} -e LAB_EXPECT_REVISION=${model_revision} -e LAB_SELFTEST=$${SELFTEST:-warn}"
+    [ "$TRACE" = "trace" ] && ENVS="$ENVS -e LAB_TRACE=1"
+    ;;
+  *) echo "unknown mode $MODE"; exit 2 ;;
+esac
+echo "$MODE" > /opt/lab/trace/mode
+case "$MODE" in s3direct|cached) echo "$${LAYERS:-${offload_layers}}" > /opt/lab/trace/layers ;; *) echo "none" > /opt/lab/trace/layers ;; esac
+# the exact settings of THIS server start, for reproducibility (the driver copies it into every arm's results)
+cat > /opt/lab/trace/config.json <<EOC
+{"mode":"$MODE","kv":"$([ "$KV" = "util" ] && echo util || echo fixed)","kv_mib":"$KV_MIB","kv_default_bytes":"${kv_cache_bytes}",
+ "gpu_util":"$${GPU_UTIL:-0.92}","max_seqs":"$${MAX_SEQS:-${max_num_seqs}}","max_len":"$${MAX_LEN:-${max_model_len}}",
+ "gpu_slots":"$${GPU_SLOTS:-${gpu_slots}}","host_mib":"$${HOST_MIB:-${host_mib}}","layers":"$(cat /opt/lab/trace/layers)","host_policy":"${host_policy}",
+ "prefix_caching":"$([ -z "$PFX" ] && echo on || echo off)","image":"${image}","model":"${model_repo}","revision":"${model_revision}",
+ "selftest":"$${SELFTEST:-warn}","started_utc":"$(date -u +%FT%TZ)"}
+EOC
+docker run -d --name qwen4 --gpus all --network host --ipc=host \
+  -v /opt/hf:/root/.cache/huggingface -v /opt/lab/trace:/opt/lab/trace $MOUNTS $ENVS \
+  $IMAGE ${model_repo} \
+  --revision ${model_revision} \
+  --served-model-name qwen4-int4 \
+  --language-model-only \
+  --host 127.0.0.1 --port 8000 \
+  --max-model-len $${MAX_LEN:-${max_model_len}} \
+  --max-num-seqs $${MAX_SEQS:-${max_num_seqs}} \
+  --gpu-memory-utilization $${GPU_UTIL:-0.92} $KVFLAG \
+  $PFX \
+  --enable-log-requests $EXTRA
+echo "started mode=$MODE $(date -u +%FT%TZ): docker logs -f qwen4" | tee -a /var/log/lab-status
+# When vLLM is ready, switch the plugin's accounting from "startup" to "inference" so warm-up / profiling transfers are never
+# mixed with transfers caused by requests. (Resident modes: the proxy answers 409, harmless.)
+nohup bash -c 'until curl -sf http://127.0.0.1:8000/health >/dev/null; do sleep 3; done; sleep 1; curl -s -XPOST http://127.0.0.1:8080/lab/control -d "{\"cmd\":\"origin\",\"name\":\"inference\"}" >/dev/null; echo "ready, accounting origin=inference $(date -u +%FT%TZ)" >> /var/log/lab-status' >/dev/null 2>&1 &
+EOS
+chmod +x /opt/lab/start_vllm.sh
+
+# ---- evidence export: tar logs/metrics/traces into S3 results/ (worker may write results/ only; see bucket policy) ----
+cat > /opt/lab/export_evidence.sh <<'EOS'
+#!/bin/bash
+# usage: sudo /opt/lab/export_evidence.sh RUN_ID    (do this BEFORE the cutoff: the instance and its disk are deleted)
+RUN="$1"; [ -z "$RUN" ] && { echo "give a run id, e.g. cached-conc4"; exit 2; }
+D=/tmp/evidence-$RUN; rm -rf $D; mkdir -p $D
+docker logs qwen4 > $D/vllm.log 2>&1
+journalctl -u lab-proxy --no-pager > $D/proxy.log 2>&1
+cp -r /opt/lab/trace $D/trace
+cp /var/log/lab-status /var/log/lab-bootstrap.log $D/ 2>/dev/null
+nvidia-smi -q > $D/nvidia-smi.txt 2>&1
+aws s3 cp --recursive $D s3://${bucket}/results/$RUN/worker/ --region ${region} --only-show-errors && echo "uploaded to s3://${bucket}/results/$RUN/worker/"
+EOS
+chmod +x /opt/lab/export_evidence.sh
+# safety nets: periodic export, and a final export ${final_export_minutes} min after boot (${expiry_minutes} min cutoff minus a margin)
+systemd-run --unit=lab-periodic-export --on-active=20m --on-unit-active=20m /opt/lab/export_evidence.sh auto-periodic || true
+systemd-run --unit=lab-final-export --on-active=${final_export_minutes}m /opt/lab/export_evidence.sh auto-final || true
+
+# ---- start the first mode automatically; the benchmark's first arm is resident-eager, so no restart is wasted ----
+echo "starting vLLM in ${autostart_mode} mode (model downloads on first start)" | tee -a /var/log/lab-status
+/opt/lab/start_vllm.sh ${autostart_mode}
