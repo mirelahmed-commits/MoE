@@ -1,0 +1,99 @@
+# moe-lab public-release ignore rules.
+# Anything listed here stays on the local disk only. Nothing in this file deletes data.
+
+# ---- Terraform: state, plans, providers, local var files (account/resource IDs, secrets) ----
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfpl
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+
+# ---- Credentials and account-specific config ----
+/local/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.aws/
+.hf-token
+.huggingface/
+*credentials*
+*.secret
+*.secrets
+
+# ---- Agent / session material: progress notes, prompts, transcripts, scratch ----
+progress.md
+PROGRESS*.md
+NOTES*.md
+notes/
+scratch/
+scratchpad/
+prompts/
+transcripts/
+agent*/
+*.transcript*
+.claude/
+CLAUDE.md
+docs/HANDOFF.md
+docs/ALLAYER_HANDOFF.md
+docs/ALLAYER_PILOT_PLAN.md
+
+# ---- Raw run output, logs, benchmark artifacts (publish only curated summaries, see results-public/) ----
+/results-s3/
+/results-verify/
+/results/
+/work/
+/build/
+/expert_slices/
+*.log
+*.jsonl
+!results-public/**/*.jsonl
+telemetry*.json*
+cache_events*.json*
+jmeter/data/prompts.jsonl
+
+# ---- Model weights and bulk binaries ----
+*.safetensors
+*.tgz
+*.tar
+*.tar.gz
+*.bin
+*.gguf
+*.pt
+*.pth
+*.npy
+*.npz
+*.pkl
+
+# ---- Local environments, tool downloads, caches ----
+.venv/
+.venv-*/
+venv/
+/.tools/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+
+# ---- Early scratch scripts at repo root (not part of the benchmark) ----
+/run.py
+/model.py
+/router.py
+
+# ---- Curated, sanitized summaries ARE public ----
+!/results-public/

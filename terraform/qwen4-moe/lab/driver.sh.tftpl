@@ -1,0 +1,162 @@
+#!/bin/bash
+# CPU-only load driver = PRIMARY experiment runner (Amazon Linux 2023, no GPU, no inbound ports).
+# It holds the JMX plan, the prompt corpus and the orchestrator (from the checksummed lab bundle), reaches the worker's lab
+# proxy on its PRIVATE IP (${worker_ip}:8080; the worker's security group admits only this instance's security group),
+# and uploads JMeter results + the worker's 1 Hz GPU log to S3. Log: /var/log/lab-bootstrap.log  Status: /var/log/lab-status
+exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
+set -u
+
+# ---- hard cutoff FIRST (shutdown behaviour = terminate); ${expiry_minutes} min is a few minutes shorter than the worker's ----
+shutdown -P +${expiry_minutes} "qwen4-moe load driver ${expiry_minutes}-minute limit" || true
+systemd-run --unit=lab-expiry --on-active=${expiry_minutes}m /usr/sbin/poweroff || true
+echo "driver booted $(date -u +%FT%TZ); auto-terminate at $(date -u -d '+${expiry_minutes} minutes' +%FT%TZ); worker ${worker_ip}" > /var/log/lab-status
+
+dnf install -y docker python3 jq && systemctl enable --now docker
+mkdir -p /opt/lab/bundle /opt/lab/results/gpu
+
+# ---- bundle: orchestrator, JMX plan, prompt corpus, analysis (checksum-verified) ----
+if aws s3 cp s3://${bucket}/lab/lab_bundle.tgz /tmp/lab_bundle.tgz --region ${region} \
+   && echo "${bundle_sha256}  /tmp/lab_bundle.tgz" | sha256sum -c -; then
+  tar -xzf /tmp/lab_bundle.tgz -C /opt/lab/bundle
+  docker build -q -t moelab-jmeter /opt/lab/bundle/jmeter && echo "jmeter image built" | tee -a /var/log/lab-status \
+    || echo "JMETER IMAGE BUILD FAILED" | tee -a /var/log/lab-status
+  python3 /opt/lab/bundle/jmeter/workload.py check --data /opt/lab/bundle/jmeter/data > /opt/lab/results/corpus_check.txt 2>&1 \
+    && echo "prompt corpus check ok" | tee -a /var/log/lab-status \
+    || echo "PROMPT CORPUS CHECK FAILED (see /opt/lab/results/corpus_check.txt)" | tee -a /var/log/lab-status
+else
+  echo "BUNDLE FETCH/CHECKSUM FAILED: orchestrator and JMeter not available" | tee -a /var/log/lab-status
+fi
+
+# ---- private connectivity probe: logged every 30 s so a security-group or boot problem is visible in /var/log/lab-status ----
+cat > /opt/lab/check_worker.sh <<'EOS'
+#!/bin/bash
+# prints reachability of the worker's lab proxy over the PRIVATE IP (503 = proxy reachable, vLLM still loading; 200 = ready)
+W=${worker_ip}
+code=$(curl -s -o /dev/null -m 5 -w '%%{http_code}' http://$W:8080/healthz || true)
+echo "worker $W:8080 healthz -> $code  ($(date -u +%FT%TZ))"
+[ "$code" = "200" ] && curl -s -m 10 http://$W:8080/lab/metrics | jq -c '{mode, plugin, targets, built, activity}' 2>/dev/null
+[ "$code" = "200" ] || [ "$code" = "503" ]
+EOS
+chmod +x /opt/lab/check_worker.sh
+cat > /etc/systemd/system/lab-worker-probe.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/opt/lab/check_worker.sh | head -1 >> /var/log/lab-worker-probe.log'
+UNIT
+cat > /etc/systemd/system/lab-worker-probe.timer <<'UNIT'
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+[Install]
+WantedBy=timers.target
+UNIT
+
+# ---- worker GPU log -> driver -> S3 (the worker also exports gpu.csv itself; this copy is taken from outside the worker) ----
+cat > /opt/lab/pull_gpu.sh <<'EOS'
+#!/bin/bash
+curl -sf -m 60 http://${worker_ip}:8080/lab/gpu_csv -o /opt/lab/results/gpu/worker_gpu.csv.tmp && mv /opt/lab/results/gpu/worker_gpu.csv.tmp /opt/lab/results/gpu/worker_gpu.csv
+EOS
+chmod +x /opt/lab/pull_gpu.sh
+cat > /etc/systemd/system/lab-gpu-pull.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/opt/lab/pull_gpu.sh; aws s3 sync /opt/lab/results s3://${bucket}/results/_driver-auto/ --region ${region} --only-show-errors'
+UNIT
+cat > /etc/systemd/system/lab-gpu-pull.timer <<'UNIT'
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now lab-worker-probe.timer lab-gpu-pull.timer
+
+# ---- experiment runner ----
+cat > /opt/lab/run_inner.sh <<'EOS'
+#!/bin/bash
+# internal: runs one orchestrator call, then stores GPU log + JMeter results in S3. Do not call directly.
+LABEL="$1"; EXP="$2"; shift 2
+OUT=/opt/lab/results/$LABEL; mkdir -p $OUT
+python3 /opt/lab/bundle/jmeter/run_experiments.py --label $LABEL --experiments $EXP --out $OUT \
+  --base http://${worker_ip}:8080 --jmeter-host ${worker_ip} --jmeter-port 8080 --image moelab-jmeter \
+  --data /opt/lab/bundle/jmeter/data "$@" 2>&1 | tee -a $OUT/run.log
+rc=$${PIPESTATUS[0]}
+/opt/lab/pull_gpu.sh; cp /opt/lab/results/gpu/worker_gpu.csv $OUT/ 2>/dev/null
+aws s3 cp --recursive $OUT s3://${bucket}/results/$LABEL/driver/ --region ${region} --only-show-errors \
+  && echo "orchestrator exit $rc; results uploaded to s3://${bucket}/results/$LABEL/driver/" | tee -a $OUT/run.log
+EOS
+cat > /opt/lab/run_experiments.sh <<'EOS'
+#!/bin/bash
+# usage: sudo /opt/lab/run_experiments.sh LABEL EXPERIMENTS [extra run_experiments.py flags...]
+#   e.g.  sudo /opt/lab/run_experiments.sh cached-w W --chain-n 100 --concurrency 4
+# The run is DETACHED (systemd unit lab-run-LABEL), so closing the SSM session cannot kill it. Then:
+#   tail -f /opt/lab/results/LABEL/run.log        systemctl status lab-run-LABEL        sudo systemctl stop lab-run-LABEL (abort)
+# FG=1 runs in the foreground instead. Results are uploaded to s3://${bucket}/results/LABEL/driver/ when the call ends.
+LABEL="$1"; EXP="$2"; [ -z "$LABEL" ] || [ -z "$EXP" ] && { echo "usage: run_experiments.sh LABEL EXPERIMENTS [flags]"; exit 2; }
+/opt/lab/check_worker.sh | head -1 || { echo "worker proxy not reachable at ${worker_ip}:8080 (security group / worker not booted yet?)"; exit 1; }
+if [ -n "$FG" ]; then exec /opt/lab/run_inner.sh "$@"; fi
+mkdir -p /opt/lab/results/$LABEL
+systemd-run --unit=lab-run-$LABEL --collect /opt/lab/run_inner.sh "$@" >/dev/null && echo "started lab-run-$LABEL; follow: tail -f /opt/lab/results/$LABEL/run.log"
+EOS
+chmod +x /opt/lab/run_inner.sh /opt/lab/run_experiments.sh
+
+# ---- UNATTENDED BENCHMARK: one command, detached, deadline-bound, uploads after every arm, stops both instances when done/failed ----
+cat > /opt/lab/bench_inner.sh <<'EOS'
+#!/bin/bash
+# internal (run by systemd as unit lab-bench): the benchmark, then a safety net if the python process ended without finalizing
+RUN="$1"; shift
+LOG=/opt/lab/results/$RUN/_run/stdout.log
+python3 /opt/lab/bundle/jmeter/bench.py --worker ${worker_ip} --bucket ${bucket} --region ${region} --run-id "$RUN"   --deadline-min ${bench_deadline_minutes} --export-reserve-min ${bench_reserve_minutes} --data /opt/lab/bundle/jmeter/data "$@" >> $LOG 2>&1
+rc=$?
+if [ ! -f /opt/lab/results/$RUN/_run/FINALIZED ]; then
+  echo "bench.py ended (rc=$rc) without finalizing: running the safety-net finalize (export + upload + shutdown)" >> $LOG
+  python3 /opt/lab/bundle/jmeter/bench.py --worker ${worker_ip} --bucket ${bucket} --region ${region} --run-id "$RUN" --finalize-only >> $LOG 2>&1
+fi
+exit $rc
+EOS
+cat > /opt/lab/guard.sh <<'EOG'
+#!/bin/bash
+# INDEPENDENT cleanup path (its own systemd unit lab-guard, started next to lab-bench but NOT inside its cgroup). It waits for the benchmark service to
+# end for ANY reason (finished, crashed, killed, `systemctl stop`), and if the run did not finalize it runs the finalize (worker evidence export, S3 sync,
+# worker + driver shutdown). Then, unless /opt/lab/KEEP_ALIVE or _run/NO_SHUTDOWN exist, it makes sure BOTH instances go down.
+RUN="$1"; R=/opt/lab/results/$RUN; LOG=$R/_run/guard.log; mkdir -p $R/_run
+sleep 8
+while systemctl is-active --quiet lab-bench; do sleep 10; done
+echo "$(date -u +%FT%TZ) benchmark service lab-bench is no longer active" >> $LOG
+if [ ! -f $R/_run/FINALIZED ]; then
+  echo "$(date -u +%FT%TZ) run did not finalize: running finalize-only" >> $LOG
+  timeout 900 python3 /opt/lab/bundle/jmeter/bench.py --worker ${worker_ip} --bucket ${bucket} --region ${region} --run-id "$RUN" --out /opt/lab/results --finalize-only >> $LOG 2>&1
+fi
+if [ -f /opt/lab/KEEP_ALIVE ] || [ -f $R/_run/NO_SHUTDOWN ]; then echo "$(date -u +%FT%TZ) shutdown skipped (KEEP_ALIVE / NO_SHUTDOWN)" >> $LOG; exit 0; fi
+echo "$(date -u +%FT%TZ) making sure both instances stop" >> $LOG
+curl -s -m 20 -X POST -H 'Content-Type: application/json' -d '{"delay_s":60}' http://${worker_ip}:8080/lab/admin/shutdown >> $LOG 2>&1; echo >> $LOG
+aws s3 cp $LOG s3://${bucket}/results/$RUN/_run/guard.log --region ${region} --only-show-errors >> $LOG 2>&1
+shutdown -h +2 "guard: benchmark service ended, stopping the driver" >> $LOG 2>&1
+EOG
+chmod +x /opt/lab/guard.sh
+cat > /opt/lab/bench_run.sh <<'EOS'
+#!/bin/bash
+# usage: sudo /opt/lab/bench_run.sh [bench.py flags]        e.g.  --deadline-min 120      (see: python3 /opt/lab/bundle/jmeter/bench.py --help)
+#   --plan-only   print the plan and the time fit, run nothing
+# Waits for the worker, runs a cached smoke test, then every benchmark arm in turn on the same GPU. Results: s3://${bucket}/results/<run id>/
+# Abort:       sudo systemctl stop lab-bench        (logs are saved and both instances stop)
+# Keep alive:  sudo touch /opt/lab/KEEP_ALIVE       (before the end: skips the shutdown; Terraform expiry still terminates)
+case " $* " in *" --plan-only "*) exec python3 /opt/lab/bundle/jmeter/bench.py --worker ${worker_ip} --bucket ${bucket} --region ${region} --data /opt/lab/bundle/jmeter/data --deadline-min ${bench_deadline_minutes} --export-reserve-min ${bench_reserve_minutes} --out /tmp/bench-plan "$@" ;; esac
+docker image inspect moelab-jmeter >/dev/null 2>&1 || { echo "JMeter image missing (see /var/log/lab-status)"; exit 1; }
+/opt/lab/check_worker.sh | head -1 || { echo "worker proxy not reachable at ${worker_ip}:8080 (security group / worker still booting?)"; exit 1; }
+RUN="bench-$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+mkdir -p /opt/lab/results/$RUN/_run
+systemd-run --unit=lab-bench --collect /opt/lab/bench_inner.sh "$RUN" "$@" >/dev/null || { echo "a benchmark is already running (unit lab-bench)"; exit 1; }
+systemd-run --unit=lab-guard --collect /opt/lab/guard.sh "$RUN" >/dev/null 2>&1 || echo "WARNING: could not start the cleanup guard (unit lab-guard)"
+echo "started run $RUN"
+echo "  follow : tail -f /opt/lab/results/$RUN/_run/bench.log"
+echo "  results: s3://${bucket}/results/$RUN/   (uploaded after every stage and arm)"
+echo "  abort  : sudo systemctl stop lab-bench    (the independent guard then saves diagnostics and stops both instances)"
+EOS
+chmod +x /opt/lab/bench_inner.sh /opt/lab/bench_run.sh
+
+# safety net: upload whatever exists shortly before the cutoff
+systemd-run --unit=lab-final-export --on-active=${final_export_minutes}m /bin/bash -c '/opt/lab/pull_gpu.sh; aws s3 sync /opt/lab/results s3://${bucket}/results/_driver-final/ --region ${region} --only-show-errors' || true
+[ "${bench_autorun}" = "true" ] && /opt/lab/bench_run.sh ${bench_extra_args} >> /var/log/lab-status 2>&1
+echo "driver ready: sudo /opt/lab/bench_run.sh   (or sudo /opt/lab/check_worker.sh ; sudo /opt/lab/run_experiments.sh LABEL EXPERIMENTS [flags])   (worker ${worker_ip})" | tee -a /var/log/lab-status

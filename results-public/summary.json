@@ -1,0 +1,208 @@
+{
+  "_note": "Sanitized from saved run artifacts. No run IDs, hostnames, account data or raw logs. Each block is a DIFFERENT configuration; do not combine numbers across blocks.",
+  "hardware": {
+    "gpu": "1x NVIDIA L40S (AWS g6e.2xlarge, ~46 GB)",
+    "model": "Qwen4-35B-A3B INT4 (compressed-tensors/Marlin), 40 routed-MoE layers x 256 experts, top-8; 10 of 40 layers use full attention",
+    "price_assumption_usd_per_hour": 2.269,
+    "price_source": "third-party tracker, not read from AWS"
+  },
+  "targets": {
+    "p95_ttft_s_max": 3.0,
+    "p95_itl_ms_max": 150.0,
+    "errors": 0
+  },
+  "A_single_layer_run": {
+    "config": "only layer 0 offloaded (S3 -> host RAM -> GPU slots, 64 slots, 192 MiB host tier); other 39 layers resident; equal total VRAM budget, KV tuned per mode",
+    "kv_tokens": {
+      "resident": 572179,
+      "cached": 579111,
+      "delta_pct": 1.2
+    },
+    "peak_vram_mib": {
+      "resident": 44477,
+      "cached": 44367
+    },
+    "sustained_60min": {
+      "resident": {
+        "concurrency": 64,
+        "out_tok_s": 694.5,
+        "p95_request_s": 5.97,
+        "errors": 0,
+        "usd_per_1m_out_tokens": 0.91
+      },
+      "cached": {
+        "concurrency": 4,
+        "out_tok_s": 30.9,
+        "p95_request_s": 9.0,
+        "errors": 0,
+        "usd_per_1m_out_tokens": 20.62,
+        "s3_gets_per_1m_tokens": 490332
+      }
+    },
+    "quality_40_questions": {
+      "resident": "37/40",
+      "cached": "38/40"
+    },
+    "reading": "Reclaimed memory bought +1.2% KV tokens and no usable capacity; cached served 4% of resident tokens/s per GPU."
+  },
+  "B_all_layer_pilot_64_slots_write_back_policy": {
+    "config": "all 40 layers cached, 64 GPU slots/layer, 'victim' host policy (write-back on every eviction), KV allocation 16384 MiB in both arms (706,087 tokens)",
+    "peak_vram_mib": {
+      "resident": 41009,
+      "cached": 28277
+    },
+    "peak_vram_reduction_mib": 12732,
+    "peak_vram_reduction_pct": 31.05,
+    "latency_lowest_rate_25_requests": {
+      "cached": {
+        "p95_ttft_s": 95.69,
+        "p95_itl_ms": 1640.5,
+        "timeouts": 1,
+        "meets_targets": false
+      }
+    },
+    "per_token_traffic": {
+      "gpu_misses": 130,
+      "host_to_gpu_mib": 219,
+      "gpu_to_host_writeback_mib": 219
+    },
+    "reading": "Large VRAM reduction, but far outside the latency targets. This is the source of the 31% figure."
+  },
+  "C_slots_pilot_authoritative_host_store": {
+    "config": "all 40 layers cached; host RAM holds ALL experts (pinned, immutable); evictions only forget the slot; grouped copies on a copy stream ordered by CUDA events. Reference = resident, KV 16384 MiB. Cached arms were given the reference KV plus the VRAM their freed slots were expected to return.",
+    "arms": {
+      "resident": {
+        "slots": 256,
+        "kv_alloc_mib": 16384,
+        "kv_tokens": 706087,
+        "peak_vram_mib": 41009,
+        "p95_ttft_s": 1.71,
+        "p95_itl_ms": 82,
+        "errors": 0,
+        "meets_targets": true,
+        "idle_vram_mib": 41001
+      },
+      "slots_224": {
+        "slots": 224,
+        "kv_alloc_mib": 18032,
+        "kv_tokens": 776979,
+        "peak_vram_mib": 41979,
+        "p95_ttft_s": 3.26,
+        "p95_itl_ms": 145,
+        "errors": 0,
+        "meets_targets": false,
+        "nonkv_vram_reclaimed_mib": 680,
+        "nonkv_vram_expected_mib": 2160,
+        "idle_vram_mib": 41969,
+        "idle_vram_vs_resident_mib": 968
+      },
+      "slots_192": {
+        "slots": 192,
+        "kv_alloc_mib": 20192,
+        "kv_tokens": 870557,
+        "peak_vram_mib": 41289,
+        "p95_ttft_s": 5.76,
+        "p95_itl_ms": 151,
+        "errors": 0,
+        "meets_targets": false,
+        "nonkv_vram_reclaimed_mib": 3528,
+        "nonkv_vram_expected_mib": 4320,
+        "idle_vram_mib": 41281,
+        "idle_vram_vs_resident_mib": 280
+      }
+    },
+    "offered_req_s": 0.104,
+    "scheduled_requests_per_arm": 25,
+    "completed_req_s_wall": {
+      "resident": 0.069,
+      "slots_224": 0.063,
+      "slots_192": 0.063
+    },
+    "per_phase_counters_low_rate_window": {
+      "slots_224": {
+        "prefill": {
+          "misses": 15567,
+          "hit_rate": 0.977,
+          "copy_gpu_s": 2.2,
+          "compute_wait_s": 1.4,
+          "slot_reuse_waits": 238
+        },
+        "decode": {
+          "misses": 6978,
+          "hit_rate": 0.998,
+          "copy_gpu_s": 1.1,
+          "compute_wait_s": 0.3,
+          "slot_reuse_waits": 0
+        },
+        "misses_per_generated_token": 1,
+        "host_to_gpu_mib_per_token": 2
+      },
+      "slots_192": {
+        "prefill": {
+          "misses": 131006,
+          "hit_rate": 0.805,
+          "copy_gpu_s": 18.3,
+          "compute_wait_s": 14.5,
+          "slot_reuse_waits": 2625
+        },
+        "decode": {
+          "misses": 47556,
+          "hit_rate": 0.988,
+          "copy_gpu_s": 7.4,
+          "compute_wait_s": 2.7,
+          "slot_reuse_waits": 0
+        },
+        "misses_per_generated_token": 12,
+        "host_to_gpu_mib_per_token": 20
+      }
+    },
+    "weight_writebacks": 0,
+    "steady_state_s3_gets": 0,
+    "host_ram": {
+      "experts_gib": 16.88,
+      "container_rss_gib": {
+        "resident": 31.3,
+        "slots_224": 42.9,
+        "slots_192": 40.7
+      },
+      "mem_available_gib": {
+        "resident": 36.3,
+        "slots_224": 20.1,
+        "slots_192": 20.2
+      }
+    },
+    "kv_bound_ladder": {
+      "ran_for": "resident only (both cached arms missed the low-rate targets, so the gate skipped them)",
+      "rungs": [
+        {
+          "offered_req_s": 0.856,
+          "finished_req_s": 0.411,
+          "p95_ttft_s": 3.13,
+          "p95_itl_ms": 162,
+          "kv_use_max": 0.68
+        },
+        {
+          "offered_req_s": 1.567,
+          "finished_req_s": 0.978,
+          "p95_ttft_s": 13.57,
+          "p95_itl_ms": 164,
+          "kv_use_max": 1.0
+        },
+        {
+          "offered_req_s": 3.356,
+          "finished_req_s": 1.044,
+          "p95_ttft_s": 205.59,
+          "p95_itl_ms": 163,
+          "kv_use_max": 1.0
+        }
+      ]
+    }
+  },
+  "not_demonstrated": [
+    "lower fleet cost",
+    "more traffic served per GPU or per dollar",
+    "any cached configuration meeting both latency targets at all-layer coverage",
+    "sustained/endurance behaviour of the all-layer cache",
+    "INT4 quality of the all-layer path (only layer-0 quality was scored; per-layer kernel parity passed on all 40)"
+  ]
+}

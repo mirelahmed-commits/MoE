@@ -1,0 +1,6 @@
+# Mac/CPU side: staging export + local tests. (On the worker these come from the vLLM image.)
+torch
+safetensors
+boto3
+numpy
+moto[s3]   # tests only

@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) and replace every <placeholder>. These six values have NO default on purpose.
+# Keep region / aws_profile / shard_bucket_name identical to MOE_LAB_BUCKET / AWS_PROFILE / AWS_REGION in config.env.example.
+region      = "<your-region>"          # e.g. "us-east-1"; AMIs and subnets are region-specific
+aws_profile = "<your-aws-cli-profile>"
+
+vpc_id                       = "<vpc-xxxxxxxx>"            # an existing VPC; security groups are created in it
+subnet_id                    = "<subnet-xxxxxxxx>"         # an existing subnet in that VPC (public, or with a NAT, so SSM/S3/image pulls work)
+worker_instance_profile_name = "<your-instance-profile>"   # existing profile: AmazonSSMManagedInstanceCore + iam/worker-role-policy.example.json
+shard_bucket_name            = "<globally-unique-bucket>"  # created by terraform; holds the 10,240 expert shards and the lab bundle
+ami_id                       = "<ami-xxxxxxxx>"            # Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04) in your region
+driver_ami_id                = "<ami-xxxxxxxx>"            # Amazon Linux 2023 x86_64 AMI in your region
+
+# Everything else has a safe default (worker and driver are OFF until enable_worker=true).
+# Pilot launch flags are passed with -var, see docs/REPRODUCE.md.

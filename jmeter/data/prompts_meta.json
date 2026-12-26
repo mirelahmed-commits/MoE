@@ -1,0 +1,77 @@
+{
+ "total": 3300,
+ "by_domain_split": {
+  "tech_gpu/cal": {
+   "n": 60,
+   "short": 36,
+   "long": 24
+  },
+  "tech_gpu/eval": {
+   "n": 600,
+   "short": 350,
+   "long": 250
+  },
+  "travel/cal": {
+   "n": 60,
+   "short": 34,
+   "long": 26
+  },
+  "travel/eval": {
+   "n": 600,
+   "short": 366,
+   "long": 234
+  },
+  "finance/cal": {
+   "n": 60,
+   "short": 32,
+   "long": 28
+  },
+  "finance/eval": {
+   "n": 600,
+   "short": 363,
+   "long": 237
+  },
+  "health_bio/cal": {
+   "n": 60,
+   "short": 37,
+   "long": 23
+  },
+  "health_bio/eval": {
+   "n": 600,
+   "short": 364,
+   "long": 236
+  },
+  "humanities/cal": {
+   "n": 60,
+   "short": 35,
+   "long": 25
+  },
+  "humanities/eval": {
+   "n": 600,
+   "short": 366,
+   "long": 234
+  }
+ },
+ "words": {
+  "short": {
+   "min": 12,
+   "median": 20,
+   "max": 30
+  },
+  "long": {
+   "min": 58,
+   "median": 87,
+   "max": 119
+  }
+ },
+ "seed": 20260101,
+ "sha256": "2b81a4157dcb4eaf95105b21872e01bb8db5c6d31ef8b7696815b42bda268d49",
+ "prefix_chars": 100,
+ "domains": {
+  "tech_gpu": "Technology and GPU infrastructure",
+  "travel": "Leisure travel and tourism",
+  "finance": "Finance and business analysis",
+  "health_bio": "Healthcare and biology",
+  "humanities": "History, literature and philosophy (unseen-domain control)"
+ }
+}
