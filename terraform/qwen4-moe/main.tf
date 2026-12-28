@@ -122,6 +122,27 @@ resource "aws_vpc_security_group_ingress_rule" "worker_from_driver" {
   referenced_security_group_id = aws_security_group.driver[0].id
 }
 
+# MIG packing pilot: each replica's vLLM listens on its own port (8001-8003); reachable from the driver security group only
+resource "aws_vpc_security_group_egress_rule" "driver_to_worker_replicas" {
+  count                        = local.driver_on ? 1 : 0
+  security_group_id            = aws_security_group.driver[0].id
+  description                  = "vLLM replicas on the worker (MIG pilot)"
+  ip_protocol                  = "tcp"
+  from_port                    = 8001
+  to_port                      = 8003
+  referenced_security_group_id = aws_security_group.worker.id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "worker_replicas_from_driver" {
+  count                        = local.driver_on ? 1 : 0
+  security_group_id            = aws_security_group.worker.id
+  description                  = "vLLM replicas (MIG pilot), from the driver security group only"
+  ip_protocol                  = "tcp"
+  from_port                    = 8001
+  to_port                      = 8003
+  referenced_security_group_id = aws_security_group.driver[0].id
+}
+
 # ---------- budget check: warns at plan time, never blocks ----------
 locals {
   hours = var.expiry_minutes / 60

@@ -199,10 +199,126 @@
     }
   },
   "not_demonstrated": [
+    "two replicas on one H100 through real MIG slices (no p5.4xlarge capacity was available)",
     "lower fleet cost",
     "more traffic served per GPU or per dollar",
     "any cached configuration meeting both latency targets at all-layer coverage",
     "sustained/endurance behaviour of the all-layer cache",
     "INT4 quality of the all-layer path (only layer-0 quality was scored; per-layer kernel parity passed on all 40)"
-  ]
+  ],
+  "D_reinvested_kv_224_slots": {
+    "config": "all 40 layers cached, host RAM authoritative, 224 slots; resident ceiling = weights + 2048 MiB KV; reinvestment arm KV = 2048 + measured reclaimed - 256 MiB margin; long-context workload (prompts about 8-31k tokens), same seeded arrivals in every arm",
+    "arms": {
+      "resident_tight_kv": {
+        "kv_mib": 2048,
+        "kv_tokens": 87906,
+        "idle_vram_mib": 26673,
+        "qualifying": {
+          "req_per_s": 0.0583,
+          "out_tok_per_s": 18.76
+        },
+        "quality": {
+          "short": "38/40",
+          "needle": "12/12"
+        }
+      },
+      "offload_fixed_kv": {
+        "kv_mib": 2048,
+        "kv_tokens": 87906,
+        "idle_vram_mib": 26017,
+        "qualifying": null,
+        "quality": {
+          "short": "38/40",
+          "needle": "12/12"
+        }
+      },
+      "offload_reinvested_kv": {
+        "kv_mib": 2448,
+        "kv_tokens": 104920,
+        "idle_vram_mib": 25977,
+        "qualifying": null,
+        "quality": {
+          "short": "37/40",
+          "needle": "12/12"
+        }
+      }
+    },
+    "reclaimed_outside_kv_mib": 656,
+    "kv_tokens_gain_pct": 19,
+    "idle_vram_vs_resident_budget_mib": -696,
+    "rungs": {
+      "0.1": {
+        "scheduled": 7,
+        "p95_ttft_s": {
+          "resident": 1.26,
+          "offload_fixed": 2.47,
+          "offload_reinvested": 2.51
+        },
+        "p95_itl_ms": {
+          "resident": 81,
+          "offload_fixed": 175,
+          "offload_reinvested": 231
+        }
+      },
+      "0.15": {
+        "scheduled": 23,
+        "p95_ttft_s": {
+          "resident": 59.3,
+          "offload_fixed": 117.7,
+          "offload_reinvested": 81.0
+        },
+        "queue_max": {
+          "resident": 18,
+          "offload_fixed": 24,
+          "offload_reinvested": 16
+        }
+      },
+      "0.2": {
+        "scheduled": 28,
+        "failed_or_timed_out": {
+          "resident": 0,
+          "offload_fixed": 9,
+          "offload_reinvested": 1
+        }
+      },
+      "0.25": {
+        "scheduled": 29,
+        "finished": {
+          "resident": 15,
+          "offload_fixed": 2,
+          "offload_reinvested": 6
+        }
+      }
+    },
+    "target_p95_itl_ms": 150,
+    "comparison_labels": "queue and failure changes are reinvested-KV offload versus fixed-KV offload, not versus resident",
+    "memory_bound_proof_resident": {
+      "kv_16384_mib": {
+        "qualifying_req_per_s": 0.3333,
+        "out_tok_per_s": 137.74,
+        "p95_itl_ms_at_top_rung": 146,
+        "note": "separate session, another instance of the same GPU type"
+      },
+      "kv_2048_mib_at_0.15_req_per_s": {
+        "kv_use_max": 0.97,
+        "queue_max": 18,
+        "p95_ttft_s": 59.3
+      }
+    },
+    "business_number_measured": {
+      "best_resident_usd_per_1m_output_tokens": 4.58,
+      "price_basis": "third-party, 2.269 USD/h plus storage and IPv4",
+      "offload": "no qualifying throughput at this budget"
+    },
+    "projection_not_measured": {
+      "resident_gpus_for_100_gpu_demand_with_30pct_headroom": 130,
+      "resident_monthly_usd": 215328,
+      "offload": "not computed, nothing qualified"
+    },
+    "caveats": [
+      "rungs held 7 to 40 requests; lightest-rung p95 is over 7 requests",
+      "one run per arm",
+      "reclaimed memory at 224 slots varied across sessions: 656, 680 and 1092 MiB"
+    ]
+  }
 }

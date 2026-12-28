@@ -61,6 +61,17 @@ variable "instance_type" {
   default = "g6e.2xlarge"
 }
 
+variable "worker_market" {
+  description = "on-demand (default) or spot (one-time, terminate on interruption) for the GPU worker."
+  type        = string
+  default     = "on-demand"
+
+  validation {
+    condition     = contains(["on-demand", "spot"], var.worker_market)
+    error_message = "worker_market is on-demand or spot."
+  }
+}
+
 variable "root_volume_gb" {
   type    = number
   default = 200
@@ -210,7 +221,7 @@ variable "budget_target_usd" {
 }
 
 variable "gpu_hourly_usd" {
-  description = "g6e.2xlarge on-demand us-east-1. From third-party trackers, not AWS-verified."
+  description = "GPU worker on-demand USD/h (default: g6e.2xlarge, us-east-1). Pass the price of the instance_type you launch."
   type        = number
   default     = 2.2421
 }

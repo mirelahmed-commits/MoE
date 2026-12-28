@@ -1038,7 +1038,7 @@ class Bench:
     # ------------------------------------------------------------------ main flow
     def run(self):
         plan = self.plan()
-        json.dump([{**{k: v for k, v in p.items() if k != "plan_stages"},
+        json.dump([{**{k: v for k, v in p.items() if k != "plan_stages" and not callable(v)},
                     "plan_stages": [{**{k: v for k, v in st.items() if k not in ("pre", "post")}, "args": st["args"] if not callable(st["args"]) else "(decided at run time)"}
                                     for st in p["plan_stages"]]} for p in plan], open(self.meta / "plan.json", "w"), indent=1)
         if self.a.plan in ("allayer", "allayer-pilot"):
@@ -1170,7 +1170,7 @@ def main():
     ap.add_argument("--epoch-min", type=int, default=10)
     ap.add_argument("--quality-max-tokens", type=int, default=700)
     ap.add_argument("--slo-max-error-rate", type=float, default=0.0)
-    ap.add_argument("--plan", choices=["capacity", "kvcap", "allayer", "allayer-pilot", "allayer-slots"], default="capacity", help="allayer-pilot = short GPU pilot for the all-layer comparison; allayer = the endurance run; capacity = matched + KV-bound + util pairs; kvcap = tune each mode's KV to a shared VRAM budget, sweep, quality, sustained")
+    ap.add_argument("--plan", choices=["capacity", "kvcap", "allayer", "allayer-pilot", "allayer-slots", "mig", "vram"], default="capacity", help="allayer-pilot = short GPU pilot for the all-layer comparison; allayer = the endurance run; capacity = matched + KV-bound + util pairs; kvcap = tune each mode's KV to a shared VRAM budget, sweep, quality, sustained")
     ap.add_argument("--jmeter-host", default=None, help="host the JMeter containers call (default: the worker private IP)")
     ap.add_argument("--vram-budget-mib", type=int, default=44800, help="kvcap: SAME total nvidia-smi budget for both modes (L40S = 46,068 MiB; about 1.2 GiB left for safety)")
     ap.add_argument("--kv-margin-mib", type=int, default=256)
@@ -1224,12 +1224,17 @@ def main():
     ap.add_argument("--no-shutdown", action="store_true")
     ap.add_argument("--plan-only", action="store_true", help="print the plan and the time/cost fit; touch nothing")
     ap.add_argument("--finalize-only", action="store_true", help="safety net: export + upload + shutdown for an existing --run-id")
+    sys.modules.setdefault("bench", sys.modules[__name__])      # mig_bench subclasses THIS module's Bench and raises THIS StageFailed
+    import mig_bench
+    import vram_bench
+    mig_bench.add_args(ap)
+    vram_bench.add_args(ap)
     a = ap.parse_args()
     if not a.run_id:
         a.run_id = "bench-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + os.urandom(2).hex()
     if not a.worker and not a.plan_only:
         ap.error("--worker (private IP) is required")
-    b = Bench(a)
+    b = mig_bench.MigBench(a) if a.plan == "mig" else vram_bench.VramBench(a) if a.plan == "vram" else Bench(a)
     if a.plan_only:
         print_plan(b)
         return 0

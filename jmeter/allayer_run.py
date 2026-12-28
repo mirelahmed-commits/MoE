@@ -149,8 +149,9 @@ async def stream_request(host, port, model, row, timeout_s, keep_text):
 
 # ----------------------------------------------------------------------------- telemetry (driver-side, independent of vLLM's own logging)
 class Telemetry:
-    def __init__(self, base, out, period=1.0, plugin_every=10):
+    def __init__(self, base, out, period=1.0, plugin_every=10, ports=None, names=None, gpu_path="/lab/gpu"):
         self.base, self.out, self.period, self.plugin_every = base.rstrip("/"), out, period, plugin_every
+        self.ports, self.names, self.gpu_path = ports or [], names or [], gpu_path   # MIG pilot: one vLLM per replica port, behind the worker proxy
         self.stop = threading.Event()
         self.th = threading.Thread(target=self.run, daemon=True)
         self.errors = 0
@@ -164,18 +165,30 @@ class Telemetry:
         with open(self.out, "a", buffering=1) as f:
             while not self.stop.is_set():
                 rec = {"ts": time.time()}
-                for key, path in (("vllm", "/lab/admin/vllm_metrics"), ("gpu", "/lab/gpu")):
+                if self.ports:                                                   # merged samples: keys prefixed "p<port>|", so sums/maxes span replicas
+                    merged, per = {}, {}
+                    for pt in self.ports:
+                        try:
+                            v = self.get(f"/lab/admin/vllm_metrics?port={pt}")
+                            per[str(pt)] = v.get("samples") or {}
+                            merged.update({f"p{pt}|{k}": x for k, x in (v.get("samples") or {}).items()})
+                        except Exception as e:                                   # noqa: BLE001
+                            rec[f"vllm_{pt}_err"] = f"{type(e).__name__}: {e}"[:120]
+                            self.errors += 1
+                    rec["vllm"] = {"samples": merged}
+                for key, path in ((("gpu", self.gpu_path),) if self.ports else (("vllm", "/lab/admin/vllm_metrics"), ("gpu", self.gpu_path))):
                     try:
                         rec[key] = self.get(path)
                     except Exception as e:                                       # noqa: BLE001
                         rec[key + "_err"] = f"{type(e).__name__}: {e}"[:120]
                         self.errors += 1
                 if n % self.plugin_every == 0:
-                    try:
-                        m = self.get("/lab/metrics", timeout=8)
-                        rec["plugin"] = {"activity": m.get("activity"), "coverage": m.get("coverage"), "layers": m.get("layers")}
-                    except Exception as e:                                       # noqa: BLE001
-                        rec["plugin_err"] = f"{type(e).__name__}: {e}"[:120]
+                    for nm in (self.names or [None]):
+                        try:
+                            m = self.get(f"/lab/admin/replica_metrics?name={nm}" if nm else "/lab/metrics", timeout=8)
+                            rec["plugin" + (f"_{nm}" if nm else "")] = {"activity": m.get("activity"), "coverage": m.get("coverage"), "layers": m.get("layers")}
+                        except Exception as e:                                   # noqa: BLE001
+                            rec["plugin_err"] = f"{type(e).__name__}: {e}"[:120]
                 f.write(json.dumps(rec, separators=(",", ":")) + "\n")
                 n += 1
                 self.stop.wait(self.period)
@@ -245,6 +258,16 @@ def summarize(out, stage_s, t0_epoch=None):
                           "preemptions_in_stage": (max(pre) - min(pre)) if len(pre) > 1 else None,
                           "gpu_mib_max": max(col(5), default=None)},
         }
+        reps = sorted({r.get("replica") for r in rs if r.get("replica") is not None})
+        if len(reps) > 1:
+            res[st]["by_replica"] = {}
+            for rp in reps:
+                rr = [r for r in rs if r.get("replica") == rp]
+                ok_r = [r for r in rr if r["ok"]]
+                res[st]["by_replica"][str(rp)] = {"scheduled": len(rr), "ok": len(ok_r), "timeouts": sum(1 for r in rr if r.get("timeout")),
+                                                  "out_tok_per_s": round(sum(r.get("completion_tokens") or r["chunks"] for r in ok_r) / stage_s, 2),
+                                                  "ttft_s": {p: pct([r["ttft_s"] for r in ok_r], p) for p in (50, 95)},
+                                                  "itl_ms": {p: pct([x for r in ok_r for x in r["itl_ms"]], p) for p in (50, 95)}}
     return res
 
 
@@ -264,11 +287,13 @@ async def replay(a):
     if missing:
         raise SystemExit(f"schedule references {len(missing)} prompts that are not in the corpus (first: {missing[0]})")
     total_s = (max(s for _, _, s, _ in sched) + 1) * a.stage_s
-    u = urlparse(a.base)
-    host, port = u.hostname, u.port or 80
+    bases = [b.strip() for b in a.base.split(",") if b.strip()]
+    targets = [(urlparse(b).hostname, urlparse(b).port or 80) for b in bases]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tel = Telemetry(a.base, out / "telemetry.jsonl")
+    ports = [int(x) for x in a.replica_ports.split(",")] if a.replica_ports else []
+    names = [x for x in a.replica_names.split(",")] if a.replica_names else []
+    tel = Telemetry(a.telemetry_base or bases[0], out / "telemetry.jsonl", ports=ports, names=names, gpu_path=a.gpu_path)
     tel.start()
     fout = open(out / "requests.jsonl", "a", buffering=1)
     loop = asyncio.get_running_loop()
@@ -276,14 +301,15 @@ async def replay(a):
     stopping = [False]
     t0_perf, t0_epoch = time.perf_counter(), time.time()
     (out / "run_clock.json").write_text(json.dumps({"t0_epoch": t0_epoch, "stage_s": a.stage_s, "arrivals": len(sched), "schedule": str(a.schedule),
-                                                    "base": a.base, "request_timeout_s": a.request_timeout_s, "total_s": total_s}))
+                                                    "base": a.base, "bases": bases, "assignment": "round-robin by arrival order", "request_timeout_s": a.request_timeout_s, "total_s": total_s}))
 
     def on_sig():
         stopping[0] = True
     for s in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(s, on_sig)
 
-    async def one(idx, t_off, stage, rid):
+    async def one(idx, t_off, stage, rid, rep):
+        host, port = targets[rep]
         t_send = time.perf_counter() - t0_perf
         late_ms = max(0.0, (t_send - t_off) * 1000)
         inflight[0] += 1
@@ -295,6 +321,8 @@ async def replay(a):
             inflight[0] -= 1
         rec.update(idx=idx, id=rid, cls=row["cls"], stage=stage, t_sched=t_off, t_send=round(t_send, 4), lateness_ms=round(late_ms, 2),
                    in_tokens_est=row.get("in_tokens_est"), max_tokens=row["max_tokens"], inflight_at_send=inflight[0] + 1)
+        if len(targets) > 1:
+            rec["replica"] = rep
         rec["itl_ms"] = [round(x, 1) for x in rec["itl_ms"]]
         fout.write(json.dumps(rec, separators=(",", ":")) + "\n")
         done_n[0] += 1
@@ -305,14 +333,14 @@ async def replay(a):
             print(f"[{time.strftime('%H:%M:%S')}] t={time.perf_counter() - t0_perf:7.0f}s sent={len(sched) - len(pending)} done={done_n[0]} in_flight={inflight[0]} peak={peak[0]}", flush=True)
     pending = list(sched)
     pt = asyncio.create_task(progress())
-    for idx, t_off, stage, rid in sched:                                 # OPEN LOOP: sleep to the scheduled time, spawn, never wait for completion
+    for k, (idx, t_off, stage, rid) in enumerate(sched):                 # OPEN LOOP: sleep to the scheduled time, spawn, never wait for completion
         if stopping[0]:
             break
         delay = t0_perf + t_off - time.perf_counter()
         if delay > 0:
             await asyncio.sleep(delay)
         pending.pop(0)
-        t = asyncio.create_task(one(idx, t_off, stage, rid))
+        t = asyncio.create_task(one(idx, t_off, stage, rid, k % len(targets)))
         tasks.add(t)
         t.add_done_callback(tasks.discard)
     # all arrivals sent (or SIGTERM): drain, bounded by the hard stop and the per-request timeout
@@ -380,6 +408,10 @@ def main():
     ap.add_argument("cmd", choices=["replay", "quality", "summarize"])
     ap.add_argument("--base")
     ap.add_argument("--model", default="qwen4-int4")
+    ap.add_argument("--telemetry-base", help="proxy URL for telemetry when --base lists replica endpoints (default: the first base)")
+    ap.add_argument("--replica-ports", default="", help="vLLM ports of the replicas, polled through the proxy for KV/queue metrics")
+    ap.add_argument("--replica-names", default="", help="replica names (r1,r2) whose expert-cache snapshots are sampled")
+    ap.add_argument("--gpu-path", default="/lab/gpu", help="proxy path for GPU memory samples (/lab/admin/gpu_mem in MIG mode)")
     ap.add_argument("--corpus")
     ap.add_argument("--schedule")
     ap.add_argument("--quality")

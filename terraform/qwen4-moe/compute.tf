@@ -21,6 +21,17 @@ resource "aws_instance" "worker" {
 
   instance_initiated_shutdown_behavior = "terminate"
 
+  dynamic "instance_market_options" {
+    for_each = var.worker_market == "spot" ? [1] : []
+    content {
+      market_type = "spot"
+      spot_options {
+        spot_instance_type             = "one-time"
+        instance_interruption_behavior = "terminate"
+      }
+    }
+  }
+
   metadata_options {
     http_tokens                 = "required"
     http_put_response_hop_limit = 2 # containers can reach IMDSv2
