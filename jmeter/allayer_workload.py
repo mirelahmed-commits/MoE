@@ -32,6 +32,9 @@ CLASSES = [
     ("xl_doc",   0.05, (24000, 31000), (256, 1024)),
     ("gen_long", 0.20, (500, 2500),    (1024, 2048)),
 ]
+# long-context mix for the VRAM-to-compute experiment: every request holds ~10-30k tokens of KV for tens of seconds, so KV capacity (not arrivals alone) can bind
+MIXES = {"standard": CLASSES,
+         "longctx": [("doc_qa", 0.45, (8000, 12000), (128, 400)), ("long_doc", 0.45, (12000, 20000), (256, 768)), ("xl_doc", 0.10, (24000, 31000), (256, 1024))]}
 CHARS_PER_TOKEN = 4.6          # calibrated against the real tokenizer when `tokenizers` + tokenizer.json are available (see --tokenizer)
 MAX_MODEL_LEN = 36864          # largest input (31k) + largest output (2k) + chat template, with margin
 
@@ -147,11 +150,26 @@ def cmd_pilot(a):
     rng = random.Random(a.seed + 8)
     with open(out / "corpus.jsonl", "w") as fc, open(out / "schedule.tsv", "w") as fs:
         for i, (t, si) in enumerate(sched):
-            name, _, ir, orng = rng.choices(CLASSES, [c[1] for c in CLASSES])[0]
+            classes = MIXES[a.mix]
+            name, _, ir, orng = rng.choices(classes, [c[1] for c in classes])[0]
             row = make_prompt(i, name, ir, orng, rng, counter)
             fc.write(json.dumps(row) + "\n")
             fs.write(f"{i}\t{t}\t{si}\t{row['id']}\n")
     print(f"pilot: ladder {ladder} req/s x {a.rung_s}s -> {len(sched)} arrivals ({sum(1 for _ in open(out / 'corpus.jsonl'))} prompts)")
+    return 0
+
+
+def cmd_quality(a):
+    """Only the scored set (the same 40 fixed questions + needles as `build`), for runs that replay a pilot ladder."""
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    counter, qr = Counter(a.tokenizer), random.Random(a.seed + 2)
+    with open(out / "quality.jsonl", "w") as f:
+        for it in B.quality_items():
+            f.write(json.dumps({"id": it["id"], "prompt": it["text"], "answer": it["expected"], "max_tokens": 1024, "ctx_tokens": 0}) + "\n")
+        for it in needle_items(qr, counter):
+            f.write(json.dumps(it) + "\n")
+    print(f"quality set: {sum(1 for _ in open(out / 'quality.jsonl'))} items")
     return 0
 
 
@@ -191,7 +209,7 @@ def cmd_check(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "pilot", "check", "flat"])
+    ap.add_argument("cmd", choices=["build", "pilot", "check", "flat", "quality"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--R", type=float, default=0.15, help="base arrival rate, requests/s (set from the resident pilot)")
     ap.add_argument("--stage-s", type=int, default=1800)
@@ -199,6 +217,7 @@ def main():
     ap.add_argument("--tokenizer", help="path to the model's tokenizer.json for exact token counts")
     ap.add_argument("--ladder", default="0.1,0.2,0.4,0.8,1.6,3.2")
     ap.add_argument("--rung-s", type=int, default=90)
+    ap.add_argument("--mix", default="standard", choices=["standard", "longctx"], help="class mix of the pilot corpus")
     ap.add_argument("--flat", help="(with cmd 'flat') existing corpus.jsonl")
     ap.add_argument("--rate", type=float, default=0.1)
     ap.add_argument("--seconds", type=int, default=300)
@@ -207,7 +226,7 @@ def main():
         n = write_flat(a.flat, a.rate, a.seconds, a.out, a.seed)
         print(f"flat schedule: {n} arrivals at {a.rate}/s for {a.seconds}s -> {a.out}")
         return 0
-    return {"build": cmd_build, "pilot": cmd_pilot, "check": cmd_check}[a.cmd](a)
+    return {"build": cmd_build, "pilot": cmd_pilot, "check": cmd_check, "quality": cmd_quality}[a.cmd](a)
 
 
 if __name__ == "__main__":

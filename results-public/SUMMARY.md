@@ -6,7 +6,7 @@ Cost uses a third-party price of $2.269/h for the GPU instance; it was not read 
 
 **Targets (set before the runs):** p95 time to first token (TTFT) ≤ 3 s, p95 inter-token latency (ITL) ≤ 150 ms, zero errors.
 
-> **Read first.** The three experiments below are different configurations. Their numbers must not be combined. In particular, the
+> **Read first.** The four experiments below are different configurations. Their numbers must not be combined. In particular, the
 > **31% peak-VRAM reduction** (experiment B) and the **145 ms p95 ITL** (experiment C) come from different cache settings, and no single
 > configuration has both a large VRAM reduction and latency within the targets.
 
@@ -68,14 +68,42 @@ KV-bound traffic ladder (run for the resident arm only; both cached arms failed 
 | 1.567 | 0.978 | 13.57 s | 164 ms | 1.00 |
 | 3.356 | 1.044 | 205.6 s | 163 ms | 1.00 |
 
+## D. Offload with the saved VRAM reinvested in KV (224 slots, tight KV budget, long-context workload)
+Question: does the memory offload frees turn into more qualifying traffic? Same L40S, same pinned checkpoint, same long-context prompts
+(about 8 to 31k tokens, mean about 14k) and the same seeded arrival ladder in every arm; targets p95 TTFT <= 3 s, p95 ITL <= 150 ms, zero
+errors. The total VRAM ceiling is the tight resident arm (weights + 2 GiB KV). The reinvestment arm gets 2,048 MiB + the **measured**
+reclaimed VRAM - a 256 MiB margin. Proof first: the resident arms showed the workload is memory-bound (2 GiB KV vs 16 GiB KV, below).
+
+| | resident, tight KV | offload, fixed KV | offload, **reinvested KV** |
+|---|---|---|---|
+| slots per layer | 256 | 224 | 224 |
+| KV allocation (MiB) / tokens | 2,048 / 87,906 | 2,048 / 87,906 | **2,448 / 104,920 (+19%)** |
+| non-KV VRAM reclaimed vs resident | n/a | 656 MiB | 656 MiB (reinvested) |
+| idle VRAM vs the resident budget | 0 | 656 MiB under | **696 MiB under** |
+| lightest rung (7 requests): p95 TTFT / p95 ITL | 1.26 s / 81 ms (pass) | 2.47 s / 175 ms (fail) | 2.51 s / **231 ms (fail; target 150 ms)** |
+| 0.15 req/s: p95 TTFT / queue max | 59 s / 18 | 118 s / 24 | **81 s / 16** |
+| 0.20 req/s: failed or timed out (of 28) | 0 | 9 | **1** |
+| 0.25 req/s: finished (of 29) | 15 | 2 | 6 |
+| qualifying rung | 0.058 req/s, 18.8 tok/s | **none** | **none** |
+| quality: short / needle | 38/40, 12/12 | 38/40, 12/12 | 37/40, 12/12 |
+
+- **Queue 24 → 16 at 0.15 req/s and failures 9 → 1 at 0.20 req/s are reinvested-KV offload vs. fixed-KV offload.** They are not comparisons against resident, which had a queue of 18 and 0 failures at those rungs.
+- **Reinvesting helped the queue and not the latency.** The p95 inter-token latency at the lightest rung was 231 ms, worse than fixed-KV offload (175 ms) and above the 150 ms target, so neither offload arm qualified on any rung.
+- **Memory-bound proof (resident):** 16 GiB KV qualified up to 0.33 req/s (137.7 output tok/s, p95 inter-token 146 ms); 2 GiB KV qualified at 0.058 req/s (18.8 tok/s) and at 0.15 req/s had KV 97% full with a queue of 18 and a 59 s p95 TTFT. The 16 GiB figures come from a separate session on another instance of the same GPU type.
+- **Business number (measured):** best resident, 137.7 qualifying output tok/s at about $4.58 per 1M output tokens (third-party price $2.269/h plus storage and IPv4). Offload qualified on no rung, so it has no qualifying throughput and no cost per qualifying token at this budget.
+- **Projection (arithmetic, not measured):** serving the demand of 100 resident GPUs with 30% headroom takes 130 of them, about $215k per month at the third-party price. Not computed for offload (nothing qualified).
+- **Sample size:** the rungs held 7, 23, 28, 29, 36 and 40 requests, so the lightest rung's p95 is over 7 requests. One run per arm; 656 MiB reclaimed here versus 680 and 1,092 MiB in other sessions shows session-to-session variation.
+- **Cache checks passed** on these arms: all 40 layers executed through the cache with kernel parity, zero weight write-backs, zero S3 reads in the measurement windows, host store complete.
+
 ## Caveats
-- **First token:** no all-layer cached configuration met the p95 TTFT target. The best (224 slots) was 3.26 s against 3 s, and prefill carries most of the misses. Each arm had 25 requests, so a p95 is roughly the second-slowest request and is noisy.
+- **First token:** no all-layer cached configuration met the p95 TTFT target. The best (224 slots) was 3.26 s against 3 s, and prefill carries most of the misses. Each arm had 25 requests, so the p95 is interpolated between the second- and third-slowest requests and is noisy.
 - **Unequal VRAM:** in C the cached arms ended above the resident reference (+968 MiB and +280 MiB idle). The freed slots returned less memory than computed, so the extra KV (+10% and +23% tokens) is not an equal-VRAM gain.
 - **Single run per arm**, one GPU, one instance type, short windows (90 s ladder rungs, 240 s low-rate stage). No variance estimate, no sustained or drift test for the all-layer cache.
 - **Quality** was scored only for experiment A (layer 0). For all 40 layers only per-layer numerical parity was checked.
 - A report-side counter for the one-time host-store fill read 0 in the saved run record; the plugin log and the host-complete checks show the store was filled. The fill takes about 2.7 s per layer.
 
 ## Not demonstrated
+The MIG question (can offload let two replicas share one H100 through real MIG slices) was **not tested**: no p5.4xlarge capacity was available.
 Fleet savings are **not** demonstrated. No configuration both met the latency targets and returned enough memory to change capacity or
 cost: A projected about 22x the GPUs at equal demand, B and the 192-slot arm of C missed the targets, and the 224-slot arm of C missed TTFT
 and used more VRAM than the reference. The test of whether freed memory serves more traffic at lower cost was therefore not run.

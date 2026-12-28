@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1040" viewBox="0 0 1000 1040" font-family="Helvetica, Arial, sans-serif">
+<title>Three-tier expert cache for one MoE layer</title>
+<rect width="1000" height="1040" fill="#ffffff"/>
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<text x="40" y="52" font-size="30" font-weight="700" fill="#111">Each MoE layer: three tiers for 256 experts</text>
+<rect x="40" y="90" width="920" height="190" rx="14" fill="#eef2f7" stroke="#5b6b82" stroke-width="2"/>
+<text x="64" y="132" font-size="24" font-weight="700" fill="#111">1. S3 object store: startup staging only</text>
+<text x="64" y="170" font-size="21" fill="#111">10,240 per-expert shards (40 layers x 256), 1.69 MiB each, checksummed.</text>
+<text x="64" y="204" font-size="21" fill="#111">Read once at startup to fill host RAM.</text>
+<text x="64" y="244" font-size="20" fill="#2d5a3d" font-weight="700">Observed: zero S3 reads during steady-state inference</text>
+<text x="64" y="268" font-size="17" fill="#555">(every valid host-authoritative measurement window; 0 weight write-backs too)</text>
+<line x1="500" y1="282" x2="500" y2="338" stroke="#333" stroke-width="3" marker-end="url(#a)"/>
+<text x="520" y="316" font-size="19" fill="#333">fill once at startup</text>
+<rect x="40" y="340" width="920" height="170" rx="14" fill="#e8f3ea" stroke="#3f7d4e" stroke-width="2"/>
+<text x="64" y="382" font-size="24" font-weight="700" fill="#111">2. Host RAM, pinned (authoritative copy)</text>
+<text x="64" y="420" font-size="21" fill="#111">All 256 experts of all 40 layers: 16.88 GiB, immutable after the fill.</text>
+<text x="64" y="454" font-size="21" fill="#111">Evicting a GPU slot just forgets it. Nothing is written back.</text>
+<line x1="500" y1="512" x2="500" y2="568" stroke="#333" stroke-width="3" marker-end="url(#a)"/>
+<text x="520" y="546" font-size="19" fill="#333">on a miss: grouped copy on a dedicated copy stream</text>
+<rect x="40" y="570" width="920" height="170" rx="14" fill="#fdf1e3" stroke="#b36a1f" stroke-width="2"/>
+<text x="64" y="612" font-size="24" font-weight="700" fill="#111">3. GPU expert slots (per layer): 192 or 224 of 256 tested</text>
+<text x="64" y="650" font-size="21" fill="#111">Kernel-ready INT4 experts. 256 slots = the fully resident reference.</text>
+<text x="64" y="684" font-size="21" fill="#111">Memory freed = (256 - slots) x 1.69 MiB x 40 layers, before fixed overhead.</text>
+<text x="64" y="718" font-size="18" fill="#555">Measured: 224 slots returned 656-1,092 MiB outside KV; 192 slots returned about 3.5 GiB.</text>
+<rect x="40" y="780" width="920" height="200" rx="14" fill="#f5f5f5" stroke="#888" stroke-width="2"/>
+<text x="64" y="822" font-size="24" font-weight="700" fill="#111">Ordering uses CUDA events, not per-expert syncs</text>
+<text x="64" y="860" font-size="21" fill="#111">The copy waits for the slot's last kernel; compute waits for the copy.</text>
+<text x="64" y="894" font-size="21" fill="#111">Adjacent experts and slots are issued as a single copy launch.</text>
+<text x="64" y="940" font-size="19" fill="#555">Served by vLLM + a cache plugin on one L40S (46 GB), driven by an open-loop load generator.</text>
+<text x="64" y="966" font-size="17" fill="#555">The earlier 64-slot pilot used a write-back host tier instead; see results-public/SUMMARY.md.</text>
+</svg>

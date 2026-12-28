@@ -63,6 +63,24 @@ The driver starts `jmeter/bench.py` by itself, exports evidence to `s3://$MOE_LA
 at the cap. The first all-layer pilot used `bench_extra_args="--plan allayer-pilot"`, `host_policy=victim` and `host_mib=13600`.
 Use `ops/watch_run.sh WORKER_ID DRIVER_ID` (needs `MOE_LAB_BUCKET`) to follow it. The layer-0 flow is in `docs/RUNBOOK_BENCH.md` and `docs/RUNBOOK_DRIVER.md`.
 
+## 4b. VRAM-to-compute pilot (does saved VRAM become qualifying traffic?)
+Same stack, a long-context workload, and arms on one GPU: a tight resident budget, offload at the same KV, offload with the measured saved VRAM reinvested as KV, and a large-KV resident reference. One L40S (`g6e.2xlarge`) is enough.
+```bash
+cd terraform/qwen4-moe
+SHA=$(cat ../../build/lab_bundle.sha256)
+terraform plan -out=vram.tfplan -var enable_worker=true -var worker_placement=ec2 -var lab_bundle_sha256=$SHA \
+  -var host_policy=authoritative -var host_mib=18000 -var max_model_len=36864 -var max_num_seqs=128 -var kv_cache_gib=16 \
+  -var expiry_minutes=150 -var bench_deadline_minutes=140 -var bench_export_reserve_minutes=10 -var bench_autorun=true \
+  -var budget_usd=<your ceiling> -var budget_target_usd=<your ceiling> \
+  -var "bench_extra_args=--plan vram --vr-slots 224 --vr-arms R_tight,O224_fixed,O224_use,R_big --vr-use-ungated 1 --vr-force 1 --sl-kv-margin-mib 256"
+terraform apply vram.tfplan
+```
+- **Always pass `-var host_policy=authoritative`.** The Terraform default is the older write-back policy; an offload arm on it measures the wrong design. The pilot now refuses to run an offload arm unless the server reports the authoritative policy.
+- `--vr-use-ungated 1` runs the reinvestment arm even if fixed-KV offload missed the latency targets. Without it that arm is skipped.
+- The pilot first proves the workload is memory-bound (a tight KV allocation fails where a large one qualifies), then sizes the reinvestment arm as the tight KV plus the measured reclaimed VRAM minus the margin.
+- Report: `python3 analysis/vram_report.py results-s3/<run id>` (comparison, per-rung table, qualifying tokens/s, cost per million tokens, and a fleet projection kept separate from the measurements).
+- The MIG packing pilot (`--plan mig`) needs a single-H100 instance (`p5.4xlarge`); it has been tested only against a fake worker.
+
 ## 5. Collect, report, tear down
 ```bash
 scripts/pull_results.sh --profile "$AWS_PROFILE" --bucket "$MOE_LAB_BUCKET" --run <run id> --dest ./results-s3

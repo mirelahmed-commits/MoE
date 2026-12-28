@@ -21,8 +21,8 @@ cat > "$OUT/bundle/lab_expertcache-0.1.dist-info/entry_points.txt" <<'M'
 [vllm.general_plugins]
 lab_expertcache = expertcache.offload_plugin:register
 M
-cp -r jmeter/Dockerfile jmeter/run_in_container.sh jmeter/workload.py jmeter/stream_probe.py jmeter/run_experiments.py jmeter/benchlib.py jmeter/bench.py jmeter/allayer_run.py jmeter/allayer_workload.py jmeter/allayer_checks.py jmeter/plan jmeter/data "$OUT/bundle/jmeter/"
-cp ops/verify_offload.py ops/lab_admin.py "$OUT/bundle/ops/"
+cp -r jmeter/Dockerfile jmeter/run_in_container.sh jmeter/workload.py jmeter/stream_probe.py jmeter/run_experiments.py jmeter/benchlib.py jmeter/bench.py jmeter/allayer_run.py jmeter/allayer_workload.py jmeter/allayer_checks.py jmeter/mig_bench.py jmeter/vram_bench.py jmeter/plan jmeter/data "$OUT/bundle/jmeter/"
+cp ops/verify_offload.py ops/lab_admin.py ops/mig_admin.py "$OUT/bundle/ops/"
 cp analysis/analyze.py analysis/parity.py analysis/bench_report.py "$OUT/bundle/analysis/"
 # reproducible tarball: sorted names, fixed mtime/owner
 # bsdtar (macOS) has no --sort: normalise mtimes, feed tar a SORTED file list, and use gzip -n (no timestamp in the header) so two builds

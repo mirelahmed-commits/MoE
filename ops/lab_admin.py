@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 
 TRACE = "/opt/lab/trace"
 MODES = {"resident", "resident-eager", "s3direct", "cached"}
@@ -79,9 +80,9 @@ _METRIC_KEEP = re.compile(r"^vllm:[a-z_]*(kv_cache|cache_usage|preempt|num_reque
                           r"time_to_first|inter_token|request_prefill|request_decode|iteration_tokens|recompute)[a-z_]*(_sum|_count|_total)?(\{[^}]*\})?\s")
 
 
-def vllm_metrics():
+def vllm_metrics(port=8000):
     """Raw Prometheus samples (no histogram buckets) whose names match; the driver stores them at 1 Hz. Names differ across vLLM versions, so match by pattern."""
-    c = http.client.HTTPConnection("127.0.0.1", 8000, timeout=5)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     c.request("GET", "/metrics")
     r = c.getresponse()
     text = r.read().decode("utf-8", "replace")
@@ -192,7 +193,11 @@ def handle(method, path, raw_body):
         if method == "GET" and route == "/lab/admin/host_mem":
             return 200, host_mem()
         if method == "GET" and route == "/lab/admin/vllm_metrics":
-            return 200, vllm_metrics()
+            q = urllib.parse.parse_qs(path.partition("?")[2])
+            port = int((q.get("port") or ["8000"])[0])
+            if port not in (8000, 8001, 8002, 8003):
+                raise ValueError("port must be 8000-8003")
+            return 200, vllm_metrics(port)
         if method == "GET" and route == "/lab/admin/status":
             return 200, status()
         if method == "POST":
@@ -200,6 +205,10 @@ def handle(method, path, raw_body):
                   "/lab/admin/shutdown": shutdown}.get(route)
             if fn:
                 return fn(body)
+        import mig_admin                                   # MIG packing pilot routes (same directory, same bundle)
+        r = mig_admin.handle(method, route, urllib.parse.parse_qs(path.partition("?")[2]), body)
+        if r is not None:
+            return r
         return 404, {"error": f"unknown admin route {method} {route}"}
     except (ValueError, TypeError) as e:
         return 400, {"error": str(e)}
